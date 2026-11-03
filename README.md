@@ -5,6 +5,7 @@ quasi-temps réel — Master 2 Data, Sup de Vinci, module Données distribuées.
 
 > Projet normalement réalisé en binôme ; réalisé ici en solo.
 
+**Rapport de projet (synthèse finale) : [RAPPORT.md](RAPPORT.md).**
 Journal de bord détaillé (statut par étape, tests, limites connues) :
 [PROJET_RETAILPULSE.md](PROJET_RETAILPULSE.md). Déploiement Kubernetes :
 [k8s/README.md](k8s/README.md).
