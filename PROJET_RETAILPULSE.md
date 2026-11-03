@@ -16,8 +16,8 @@ construit par-dessus. Référence : `../../RetailPulse_Cahier_des_charges_Master
 | 6 | Spark Structured Streaming | ✅ fonctionnel et testé ; reprise à froid validée, reprise à chaud limitée (voir ci-dessous) |
 | 7 | Persistance PostgreSQL | ✅ schéma, upsert agrégats, table `orders` alimentée |
 | 8 | Tableau de bord | ✅ Streamlit fonctionnel (`dashboard/`) |
-| 9 | Docker / Kubernetes | 🟨 Docker complet ; manifestes K8s écrits (`k8s/`), déploiement en attente d'un cluster disponible |
-| 10 | Validation et soutenance | 🟨 Tests de résilience et mesures de performance en cours (voir sections dédiées) |
+| 9 | Docker / Kubernetes | ✅ Docker complet ; déployé et vérifié sur Kubernetes (`docker-desktop`), tous les pods opérationnels |
+| 10 | Validation et soutenance | ✅ Tous les scénarios de tests réalisés (y compris « pod indisponible ») ; mesures de performance faites ; support de soutenance restant à préparer |
 
 ## Architecture réellement construite
 
@@ -114,10 +114,54 @@ largement surdimensionné pour ce volume pédagogique).
 
 ## Kubernetes (`k8s/`)
 
-Manifestes écrits et images construites (`retailpulse-app:latest`,
-`retailpulse-dashboard:latest`) ; déploiement en attente d'un cluster
-disponible (Kubernetes à activer dans Docker Desktop). Voir
-[`k8s/README.md`](k8s/README.md) pour l'ordre d'application et la vérification.
+**Déployé et vérifié** sur le Kubernetes intégré à Docker Desktop (cluster
+`docker-desktop`, nœud `desktop-control-plane` — implémentation interne de
+type `kind`). Voir [`k8s/README.md`](k8s/README.md) pour l'ordre d'application.
+
+### État du déploiement
+
+| Ressource | Statut constaté |
+|---|---|
+| `kafka-0` (StatefulSet) | ✅ Running, PVC liée (1Gi) |
+| `postgres-0` (StatefulSet) | ✅ Running, PVC liée (1Gi) |
+| Job `collector` | ✅ Complete — 194 produits + 208 clients publiés dans Kafka |
+| Job `reference-loader` | ✅ Complete après 1 retry (premier essai en échec transitoire : coordinateur Kafka pas encore élu juste après le démarrage du broker — comportement normal, le `backoffLimit` du Job a géré la reprise automatiquement) |
+| `order-simulator` (Deployment) | ✅ Running, génère des commandes |
+| `spark` (Deployment) | ✅ Running (après un pull d'image volumineux — `quay.io/jupyter/pyspark-notebook` doit être importé dans le containerd interne du nœud `kind`, plusieurs minutes) |
+| `dashboard` (Deployment + Service NodePort) | ✅ Running, healthcheck HTTP OK |
+
+### Accès au dashboard — limite réseau NodePort découverte
+
+Le Service `dashboard` est bien de type `NodePort` (port 30851) comme demandé
+par le cahier des charges, et **fonctionne correctement à l'intérieur du
+cluster** (`curl http://dashboard:8501` depuis un autre pod → `200`). En
+revanche, **le NodePort n'est pas routé vers `localhost` depuis Windows** sur
+ce cluster — limite du type d'implémentation Kubernetes de Docker Desktop
+constatée ici (nœud nommé `desktop-control-plane`, schéma typique d'un
+cluster `kind` : les NodePort d'un cluster `kind` ne sont exposés sur l'hôte
+que si le cluster a été créé avec un mapping de port explicite, ce que
+l'intégration Docker Desktop ne fait pas automatiquement pour les Services
+applicatifs).
+
+**Contournement utilisé et documenté** : `kubectl -n retailpulse port-forward
+svc/dashboard 8502:8501`, accès ensuite sur `http://localhost:8502` — testé,
+fonctionne (`200`). Pour un vrai cluster multi-nœuds (cloud ou on-prem), le
+NodePort fonctionnerait nativement sans ce contournement ; c'est une
+particularité de cet environnement de développement local, pas du manifeste
+lui-même.
+
+### Test de résilience « pod indisponible »
+
+```bash
+kubectl -n retailpulse delete pod -l app=order-simulator
+```
+
+Résultat : le pod supprimé (`order-simulator-...-9tvms`) a été remplacé par
+un nouveau pod (`order-simulator-...-94ckt`) **en moins de 5 secondes**,
+`1/1 Running` immédiatement. Logs confirmés : le nouveau pod a rechargé ses
+référentiels depuis Kafka et repris la génération de commandes normalement —
+aucune intervention manuelle nécessaire, comportement du contrôleur
+Deployment conforme à l'attendu du cahier des charges.
 
 | Ressource | Fichier | Détail |
 |---|---|---|
@@ -148,7 +192,7 @@ des fichiers réels (pas de copie manuelle, pas de divergence possible).
 | **PostgreSQL indisponible** | `docker stop postgres-demo`, attente, `docker start` | ✅ Connexion échoue proprement (`OperationalError`), dashboard conçu pour l'intercepter et se reconnecter (`st.cache_resource.clear()`) ; au redémarrage, reconnexion réussie, **0 perte de données** (189 commandes retrouvées) |
 | Reprise Spark (checkpoint vidé) | Arrêt puis relance avec volume de checkpoint vide | ✅ Recalcul complet correct et idempotent, rapide (~20s) |
 | Reprise Spark (checkpoint conservé) | Arrêt puis relance sans vider le checkpoint | 🟡 Limite connue, voir ci-dessous |
-| Pod indisponible | — | ⬜ Nécessite le cluster Kubernetes (pas encore disponible) |
+| **Pod indisponible** | `kubectl delete pod` sur `order-simulator` (Kubernetes) | ✅ Nouveau pod recréé en < 5s, service repris automatiquement (référentiels rechargés, commandes générées) — voir section Kubernetes |
 | **Événement tardif** | Publié une commande+paiement avec `event_timestamp` à -2h, après avoir laissé le watermark avancer près de l'heure courante | ✅ **Rejeté silencieusement** : 0 ligne dans `orders` et `sales_aggregates` pour cette commande (watermark 10 min dépassé) — comportement attendu et documenté |
 | Spark : pipeline complet → PostgreSQL | — | ✅ `sales_aggregates` + `orders` alimentées en parallèle, FK valides |
 | Dashboard | — | ✅ Démarre, répond HTTP 200, affiche les KPI/graphiques à partir des données réelles |
