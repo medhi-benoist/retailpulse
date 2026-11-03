@@ -1,0 +1,20 @@
+# Configuration non sensible, partagee par les composants applicatifs.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: retailpulse-config
+  namespace: retailpulse
+data:
+  DUMMYJSON_BASE_URL: "https://dummyjson.com"
+  DUMMYJSON_PRODUCTS_PATH: "/products"
+  DUMMYJSON_USERS_PATH: "/users"
+  DUMMYJSON_CARTS_PATH: "/carts"
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  PRODUCER_INTERVAL_MIN_SECONDS: "0.5"
+  PRODUCER_INTERVAL_MAX_SECONDS: "2"
+  PRODUCER_PAYMENT_COMPLETED_RATE: "0.85"
+  PRODUCER_PAYMENT_FAILED_RATE: "0.10"
+  POSTGRES_HOST: "postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "retailpulse"
+  DASHBOARD_REFRESH_SECONDS: "300"

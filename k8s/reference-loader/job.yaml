@@ -1,0 +1,30 @@
+# Execution ponctuelle : charge retail-products/retail-customers (Kafka) dans
+# PostgreSQL (upsert). A appliquer APRES que le Job collector soit Complete
+# (pas d'orchestration automatique entre Jobs dans ce cluster pedagogique).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: reference-loader
+  namespace: retailpulse
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: reference-loader
+          image: retailpulse-app:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "reference_loader.py"]
+          envFrom:
+            - configMapRef:
+                name: retailpulse-config
+            - secretRef:
+                name: retailpulse-secrets
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "300m"
+              memory: "256Mi"

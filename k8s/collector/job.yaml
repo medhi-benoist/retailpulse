@@ -1,0 +1,28 @@
+# Execution ponctuelle : collecte DummyJSON -> Kafka (retail-products, retail-customers).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: collector
+  namespace: retailpulse
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: collector
+          image: retailpulse-app:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "collector.py"]
+          envFrom:
+            - configMapRef:
+                name: retailpulse-config
+            - secretRef:
+                name: retailpulse-secrets
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "300m"
+              memory: "256Mi"

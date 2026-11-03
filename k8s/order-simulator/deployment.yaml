@@ -1,0 +1,33 @@
+# Simulation commerciale continue : genere ORDER_CREATED + paiement en boucle.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-simulator
+  namespace: retailpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: order-simulator
+  template:
+    metadata:
+      labels:
+        app: order-simulator
+    spec:
+      containers:
+        - name: order-simulator
+          image: retailpulse-app:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "order_simulator.py"]
+          envFrom:
+            - configMapRef:
+                name: retailpulse-config
+            - secretRef:
+                name: retailpulse-secrets
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "300m"
+              memory: "256Mi"

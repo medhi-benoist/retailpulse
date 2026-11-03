@@ -1,0 +1,233 @@
+# RetailPulse — Journal de bord du projet
+
+Documentation vivante, mise à jour à chaque étape. Complète le [README.md](README.md)
+(qui documente le TP Kafka de base) en couvrant l'ensemble du pipeline RetailPulse
+construit par-dessus. Référence : `../../RetailPulse_Cahier_des_charges_Master2_Sup_de_Vinci.pdf`.
+
+## Avancement par rapport à la démarche recommandée (cahier des charges, section 16)
+
+| # | Étape | Statut |
+|---|---|---|
+| 1 | Cadrage et conception | ✅ |
+| 2 | Exploration de DummyJSON | ✅ |
+| 3 | Référentiels (collecteur → Kafka → PostgreSQL) | ✅ |
+| 4 | Kafka KRaft (topics, partitions, clés) | ✅ |
+| 5 | Simulation commerciale (producteur) | ✅ |
+| 6 | Spark Structured Streaming | ✅ fonctionnel et testé ; reprise à froid validée, reprise à chaud limitée (voir ci-dessous) |
+| 7 | Persistance PostgreSQL | ✅ schéma, upsert agrégats, table `orders` alimentée |
+| 8 | Tableau de bord | ✅ Streamlit fonctionnel (`dashboard/`) |
+| 9 | Docker / Kubernetes | 🟨 Docker complet ; manifestes K8s écrits (`k8s/`), déploiement en attente d'un cluster disponible |
+| 10 | Validation et soutenance | 🟨 Tests de résilience en cours (voir section Tests) ; mesures de performance pas commencées |
+
+## Architecture réellement construite
+
+```
+DummyJSON (products, users)
+      │
+      ▼
+collector.py ──────────► retail-products, retail-customers (Kafka)
+      │                           │
+      │                           ▼
+      │                 reference_loader.py ──► products, customers (PostgreSQL)
+      ▼
+order_simulator.py ─────► retail-orders, retail-order-events (Kafka)
+                                  │
+                                  ▼
+streaming/streaming_job.py (Spark Structured Streaming)
+  - jointure stream-stream orders <-> order-events (sur order_id, watermark 10 min)
+  - enrichissement avec le catalogue produits (lecture batch de retail-products)
+  - filtre PAYMENT_COMPLETED uniquement pour le CA
+  - dedup par event_id, agrégation par catégorie, fenêtres de 5 minutes
+                                  │
+                      ┌───────────┴───────────┐
+                      ▼                       ▼
+         PostgreSQL : sales_aggregates   PostgreSQL : orders
+         (upsert ON CONFLICT)            (upsert ON CONFLICT, status='PAID')
+                                  │
+                                  ▼
+                   dashboard/app.py (Streamlit, port 8501)
+```
+
+## Composants
+
+### `collector.py`
+Appelle DummyJSON (`/products`, `/users`) via les URL du `.env`, normalise les champs
+utiles au modèle relationnel, publie dans `retail-products` / `retail-customers`.
+Retry + détection de réponse incomplète (total vs reçu). Testé : 194 produits,
+208 clients publiés avec succès.
+
+### `reference_loader.py`
+Lit `retail-products`/`retail-customers` depuis le début et upsert dans les tables
+PostgreSQL `products`/`customers` (`ON CONFLICT DO UPDATE`). Rejouable sans
+doublons. Testé : 194 produits + 208 clients upsertés.
+
+### `order_simulator.py`
+Charge `retail-products`/`retail-customers` **depuis Kafka** en mémoire (choix
+d'architecture explicitement permis par le cahier des charges : « se connecter à
+PostgreSQL... ou utiliser les référentiels disponibles selon l'architecture
+retenue »). Génère en boucle `ORDER_CREATED` (1 produit, quantité 1-5) puis son
+paiement (`PAYMENT_COMPLETED` 85% / `PAYMENT_FAILED` 10% / `ORDER_CANCELLED` 5%,
+réglable via `.env`). Clé Kafka = `order_id`. Arrêt propre sur SIGINT/SIGTERM
+(flush + comptage des commandes générées). Testé avec succès.
+
+### `postgres/init.sql`
+Schéma complet section 9 du cahier des charges : `products`, `customers`, `orders`,
+`sales_aggregates` (avec `UNIQUE(category, window_start, window_end)` pour l'upsert),
+index sur `orders.customer_id`/`created_at`, `products.category`,
+`sales_aggregates.window_start`/`category`.
+
+### `streaming/streaming_job.py`
+Pipeline Spark Structured Streaming complet, deux requêtes en parallèle :
+1. Lit `retail-orders` (filtre `ORDER_CREATED`) et `retail-order-events` (filtre
+   `PAYMENT_COMPLETED` uniquement — règle de chiffre d'affaires du cahier des charges).
+2. Déduplique les paiements par `event_id` (`dropDuplicatesWithinWatermark`).
+3. Jointure stream-stream des deux flux sur `order_id`, bornée dans le temps
+   (watermark 10 min des deux côtés, requis par Spark pour les jointures stream-stream).
+4. Enrichit avec le catalogue produits (`retail-products`, lu en **batch** au
+   démarrage — limite connue : un nouveau produit ajouté après coup ne sera pris
+   en compte qu'au prochain redémarrage du job).
+5. Agrège par catégorie sur des fenêtres de 5 minutes → upsert `sales_aggregates`.
+6. En parallèle, upsert le détail de chaque commande payée → table `orders`
+   (`status='PAID'` ; limite assumée : les commandes en attente/échouées/annulées
+   n'y apparaissent pas pour l'instant).
+7. Les deux upserts passent par `foreachBatch` + `psycopg2`
+   (`INSERT ... ON CONFLICT DO UPDATE`), idempotents.
+8. Checkpoint persistant sur un **volume Docker nommé** (`spark_checkpoints`),
+   pas un bind-mount Windows.
+
+**Config notable** : `spark.sql.shuffle.partitions` réduit à 4 (défaut Spark = 200,
+largement surdimensionné pour ce volume pédagogique).
+
+## Infrastructure (`docker-compose.yml`)
+
+| Service | Image | Rôle |
+|---|---|---|
+| `kafka` | `apache/kafka:4.0.0` | Broker KRaft, 3 partitions par topic |
+| `collector` | build local | Job one-shot DummyJSON → Kafka |
+| `reference-loader` | build local | Job one-shot Kafka → PostgreSQL (référentiels) |
+| `order-simulator` | build local | Simulation continue commandes/paiements |
+| `postgres` | `postgres:16-alpine` | Persistance, schéma auto-initialisé |
+| `spark` | `quay.io/jupyter/pyspark-notebook` | Spark 4.2.0, job streaming |
+| `dashboard` | build local (`dashboard/`) | Streamlit, port 8501 |
+
+`consumer`/`producer` restent le TP Kafka de base (non branchés sur le pipeline RetailPulse).
+
+## Kubernetes (`k8s/`)
+
+Manifestes écrits et images construites (`retailpulse-app:latest`,
+`retailpulse-dashboard:latest`) ; déploiement en attente d'un cluster
+disponible (Kubernetes à activer dans Docker Desktop). Voir
+[`k8s/README.md`](k8s/README.md) pour l'ordre d'application et la vérification.
+
+| Ressource | Fichier | Détail |
+|---|---|---|
+| Namespace | `namespace/namespace.yaml` | `retailpulse` |
+| ConfigMap / Secret | `config/` | Config non sensible + identifiants PostgreSQL (démo) |
+| Kafka | `kafka/kafka.yaml` | StatefulSet 1 réplique, KRaft, PVC 1Gi, service headless |
+| PostgreSQL | `postgres/postgres.yaml` | StatefulSet, PVC 1Gi, init SQL monté via ConfigMap (généré depuis `postgres/init.sql`) |
+| Collecteur | `collector/job.yaml` | Job one-shot |
+| Reference Loader | `reference-loader/job.yaml` | Job one-shot (après le collecteur) |
+| Producteur | `order-simulator/deployment.yaml` | Deployment 1 réplique |
+| Spark | `spark/deployment.yaml` | Deployment, PVC checkpoint 1Gi, script monté via ConfigMap (généré depuis `streaming/streaming_job.py`), `fsGroup: 100` pour la propriété du volume |
+| Dashboard | `dashboard/deployment.yaml` | Deployment + Service NodePort (30851), probes readiness/liveness HTTP |
+
+Les ConfigMaps `postgres-init-sql` et `spark-streaming-job` sont générées avec
+`kubectl create configmap ... --from-file=... --dry-run=client -o yaml` à partir
+des fichiers réels (pas de copie manuelle, pas de divergence possible).
+
+## Tests réalisés (section 13 du cahier des charges)
+
+| Scénario (cahier des charges) | Manipulation | Résultat |
+|---|---|---|
+| Flux nominal | Collecte + producteur + Spark | ✅ Messages circulent, agrégats visibles dans PostgreSQL |
+| Collecte DummyJSON → Kafka | `collector.py` | ✅ 194 produits + 208 clients, 0 invalide |
+| Référentiels Kafka → PostgreSQL | `reference_loader.py` | ✅ 194 produits + 208 clients upsertés |
+| Simulation commandes → Kafka | `order_simulator.py` | ✅ Génération continue, arrêt propre vérifié (SIGTERM) |
+| Paiement échoué | `PAYMENT_FAILED`/`ORDER_CANCELLED` générés par le simulateur (10%/5%) | ✅ Filtrés en amont de la jointure Spark, n'augmentent jamais `sales_aggregates` |
+| **Doublon (`event_id` rejoué)** | Publié manuellement le même `event_id` de paiement 2 fois (2 commandes de test distinctes) | ✅ **Confirmé en base** : `order_count=1` et non 2 dans les deux cas (`dropDuplicatesWithinWatermark`) — voir détail ci-dessous |
+| **PostgreSQL indisponible** | `docker stop postgres-demo`, attente, `docker start` | ✅ Connexion échoue proprement (`OperationalError`), dashboard conçu pour l'intercepter et se reconnecter (`st.cache_resource.clear()`) ; au redémarrage, reconnexion réussie, **0 perte de données** (189 commandes retrouvées) |
+| Reprise Spark (checkpoint vidé) | Arrêt puis relance avec volume de checkpoint vide | ✅ Recalcul complet correct et idempotent, rapide (~20s) |
+| Reprise Spark (checkpoint conservé) | Arrêt puis relance sans vider le checkpoint | 🟡 Limite connue, voir ci-dessous |
+| Pod indisponible | — | ⬜ Nécessite le cluster Kubernetes (pas encore disponible) |
+| **Événement tardif** | Publié une commande+paiement avec `event_timestamp` à -2h, après avoir laissé le watermark avancer près de l'heure courante | ✅ **Rejeté silencieusement** : 0 ligne dans `orders` et `sales_aggregates` pour cette commande (watermark 10 min dépassé) — comportement attendu et documenté |
+| Spark : pipeline complet → PostgreSQL | — | ✅ `sales_aggregates` + `orders` alimentées en parallèle, FK valides |
+| Dashboard | — | ✅ Démarre, répond HTTP 200, affiche les KPI/graphiques à partir des données réelles |
+
+### Détail du test de déduplication
+
+Deux commandes de test publiées manuellement (hors simulateur), chacune avec son
+`event_id` de paiement publié **deux fois d'affilée** avant le démarrage de Spark :
+
+```sql
+SELECT category, window_start, order_count, total_revenue
+FROM sales_aggregates WHERE category='beauty' ORDER BY window_start;
+
+   category   |      window_start      | order_count | total_revenue
+   beauty     | 2026-11-02 15:10:00+00 |      1      |     999.99
+   beauty     | 2026-11-02 15:15:00+00 |      1      |     999.99
+```
+
+`order_count=1` dans les deux fenêtres malgré le paiement publié deux fois chacune :
+la déduplication par `event_id` fonctionne.
+
+### Bug trouvé et corrigé pendant les tests
+
+Le premier essai de ce test utilisait un `order_id` au format `"test-dup-<uuid>"`
+au lieu d'un UUID pur. La table `orders.order_id` est typée `UUID` : l'insertion a
+levé `psycopg2.errors.InvalidTextRepresentation`, et **cette seule ligne invalide
+a fait planter tout le job Spark** (`foreachBatch` sans gestion d'erreur →
+`StreamingQueryException` → process JVM arrêté). Corrigé dans
+`streaming_job.py` (`_upsert_with_isolation`) : l'upsert tente d'abord le batch
+complet ; s'il échoue, il rejoue **ligne par ligne** et n'ignore que les lignes
+réellement invalides (loguées), sans jamais arrêter la requête de streaming —
+conforme à l'exigence du cahier des charges de « tracer ou isoler les messages
+invalides ». Re-testé avec succès : `[orders batch 0] 190/191 ligne(s) upsert(s)
+apres isolation`, la ligne malformée a été ignorée et loguée, le reste du
+pipeline a continué normalement.
+
+## Fiabilité, cohérence et transactions (cahier des charges, section 12)
+
+| Exigence | Où / comment |
+|---|---|
+| Gestion des erreurs de collecte et de publication | `collector.py` : retry (3 tentatives) sur l'appel DummyJSON, détection de réponse incomplète (`total` vs reçu), producteur Kafka `acks=all` + `enable.idempotence=True` |
+| Tracer/isoler les événements invalides | `collector.py` : enregistrements sans champ obligatoire loggés et exclus (ne bloquent pas le reste). `streaming_job.py` : filtre `event_id`/`order_id` non nuls ; upsert PostgreSQL avec isolation ligne par ligne en cas d'erreur (voir bug corrigé ci-dessous) |
+| Distinguer `event_id`, `order_id`, identifiants de référentiel | Contrat d'événement respecté partout : `event_id` (dédup), `order_id` (corrélation commande/paiement), `product_id`/`customer_id` (référentiels DummyJSON) — jamais confondus dans le code |
+| Événements tardifs et watermark | `WATERMARK_DELAY = "10 minutes"` sur les deux flux (orders, payments) avant la jointure stream-stream ; documenté dans `streaming_job.py`. Test explicite pas encore réalisé (voir Tests) |
+| Arrêt propre du producteur, reprise contrôlée | `order_simulator.py` : handler SIGINT/SIGTERM, flush Kafka avant sortie, comptage des commandes générées affiché. Testé. |
+| Idempotence du stockage des agrégats | Contrainte `UNIQUE(category, window_start, window_end)` + `ON CONFLICT DO UPDATE` sur `sales_aggregates` ; `ON CONFLICT (order_id) DO UPDATE` sur `orders`. Démontré par la reprise à froid (mêmes totaux après recalcul complet) et par le test de doublon |
+
+## Limites connues (à exposer en soutenance)
+
+- **Reprise à chaud de Spark lente/bloquante.** Redémarrer le job avec un
+  checkpoint **non vide** reste bloqué (CPU quasi nul, I/O inactif) sur cet
+  environnement Docker Desktop / WSL2, y compris après avoir déplacé le
+  checkpoint sur un volume Docker natif (donc pas un problème de bind-mount
+  Windows) et corrigé la propriété du volume (`jovyan`, uid 1000). Le
+  redémarrage à **froid** (checkpoint vidé) fonctionne et est rapide (~20s) et
+  produit un résultat strictement correct (upsert idempotent démontré, mêmes
+  totaux retrouvés). Cause racine non identifiée avec certitude — probablement
+  liée à la restauration du state store Spark (`HDFSBackedStateStoreProvider`)
+  pour la jointure stream-stream, potentiellement amplifiée par les deux
+  requêtes de streaming concurrentes. À ré-investiguer si le temps le permet
+  (pistes : RocksDB state store backend, réduire encore le nombre de
+  partitions, tester sur une machine Linux native).
+- Catalogue produits chargé une seule fois en batch par le job Spark (pas de
+  rafraîchissement à chaud).
+- `order_simulator.py` lit les référentiels depuis Kafka et non depuis
+  PostgreSQL — choix explicitement permis par le cahier des charges (6.3).
+- Table `orders` n'est alimentée que pour les commandes payées avec succès
+  (`PAYMENT_COMPLETED`) ; pas de suivi des commandes en attente/échouées/annulées.
+- Dashboard : « commandes payées » = nombre de lignes dans `orders` (donc
+  déjà filtré sur succès par construction, cf. point précédent).
+
+## Prochaines étapes
+
+1. Déployer sur Kubernetes dès le cluster disponible (`k8s/README.md`).
+2. Test « pod indisponible » (`kubectl delete pod`) une fois le cluster en place.
+3. Test « événement tardif » (publier un événement avec un `event_time` ancien,
+   observer le comportement vis-à-vis du watermark).
+4. Mesures de performance (débit, latence, ressources CPU/RAM), au moins
+   2 expériences en faisant varier le débit du producteur et/ou les partitions.
+5. Dépôt Git (rien n'est encore versionné).
+6. Éventuellement : repartir sur la reprise à chaud de Spark si le temps le
+   permet.

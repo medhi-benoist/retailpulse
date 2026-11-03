@@ -1,0 +1,70 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spark-checkpoints
+  namespace: retailpulse
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark
+  namespace: retailpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spark
+  template:
+    metadata:
+      labels:
+        app: spark
+    spec:
+      # fsGroup : l'image Jupyter redescend toujours l'execution vers
+      # l'utilisateur jovyan (uid 1000, gid 100). fsGroup force le volume
+      # de checkpoint a appartenir a ce groupe des le montage (meme bug que
+      # rencontre avec le volume Docker Compose, corrige ici nativement).
+      securityContext:
+        fsGroup: 100
+      containers:
+        - name: spark
+          image: quay.io/jupyter/pyspark-notebook:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - bash
+            - -c
+            - >
+              pip install --quiet psycopg2-binary &&
+              spark-submit
+              --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.0,org.postgresql:postgresql:42.7.4
+              --conf spark.sql.shuffle.partitions=4
+              /opt/streaming/streaming_job.py
+          envFrom:
+            - configMapRef:
+                name: retailpulse-config
+            - secretRef:
+                name: retailpulse-secrets
+          volumeMounts:
+            - name: streaming-job
+              mountPath: /opt/streaming/streaming_job.py
+              subPath: streaming_job.py
+            - name: checkpoints
+              mountPath: /opt/streaming/checkpoints
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1500m"
+              memory: "2Gi"
+      volumes:
+        - name: streaming-job
+          configMap:
+            name: spark-streaming-job
+        - name: checkpoints
+          persistentVolumeClaim:
+            claimName: spark-checkpoints

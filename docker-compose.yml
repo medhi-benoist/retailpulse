@@ -1,0 +1,130 @@
+services:
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: kafka-demo
+    hostname: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    volumes:
+      - kafka_data:/tmp/kraft-combined-logs
+
+  consumer:
+    build: .
+    container_name: kafka-consumer-demo
+    command: ["python", "consumer.py"]
+    depends_on:
+      - kafka
+
+  producer:
+    build: .
+    container_name: kafka-producer-demo
+    command: ["python", "producer.py"]
+    depends_on:
+      - kafka
+
+  collector:
+    build: .
+    container_name: kafka-collector-demo
+    command: ["python", "collector.py"]
+    env_file:
+      - .env
+    depends_on:
+      - kafka
+
+  order-simulator:
+    build: .
+    container_name: kafka-order-simulator-demo
+    command: ["python", "order_simulator.py"]
+    env_file:
+      - .env
+    depends_on:
+      - kafka
+
+  reference-loader:
+    build: .
+    container_name: kafka-reference-loader-demo
+    command: ["python", "reference_loader.py"]
+    env_file:
+      - .env
+    depends_on:
+      kafka:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres-demo
+    environment:
+      POSTGRES_DB: retailpulse
+      POSTGRES_USER: retailpulse
+      POSTGRES_PASSWORD: retailpulse
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U retailpulse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  spark:
+    image: quay.io/jupyter/pyspark-notebook:latest
+    container_name: spark-streaming-demo
+    volumes:
+      - ./streaming:/opt/streaming
+      # Checkpoint sur un volume Docker natif (filesystem Linux), pas un
+      # bind-mount Windows : relire l'etat depuis un bind-mount Windows est
+      # tres lent (beaucoup de petits fichiers) et provoquait un blocage au
+      # redemarrage. Le volume doit appartenir a jovyan (uid 1000, gid 100) :
+      # l'image Jupyter redescend toujours les privileges vers cet utilisateur
+      # via start.sh, meme avec `user: root` sur ce service (sans effet ici,
+      # volontairement omis). Proprietaire corrige une fois via :
+      #   docker run --rm -v tp-kafka-python-json_spark_checkpoints:/data alpine chown -R 1000:100 /data
+      - spark_checkpoints:/opt/streaming/checkpoints
+    env_file:
+      - .env
+    depends_on:
+      kafka:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    command:
+      - bash
+      - -c
+      - >
+        pip install --quiet psycopg2-binary &&
+        spark-submit
+        --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.0,org.postgresql:postgresql:42.7.4
+        /opt/streaming/streaming_job.py
+
+  dashboard:
+    build: ./dashboard
+    container_name: retailpulse-dashboard
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  kafka_data:
+  postgres_data:
+  spark_checkpoints:

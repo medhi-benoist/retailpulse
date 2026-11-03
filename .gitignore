@@ -1,0 +1,14 @@
+# Secrets / config locale
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Artefacts d'execution Spark (checkpoints) - jamais versionnes
+streaming/checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
