@@ -17,7 +17,7 @@ construit par-dessus. Référence : `../../RetailPulse_Cahier_des_charges_Master
 | 7 | Persistance PostgreSQL | ✅ schéma, upsert agrégats, table `orders` alimentée |
 | 8 | Tableau de bord | ✅ Streamlit fonctionnel (`dashboard/`) |
 | 9 | Docker / Kubernetes | 🟨 Docker complet ; manifestes K8s écrits (`k8s/`), déploiement en attente d'un cluster disponible |
-| 10 | Validation et soutenance | 🟨 Tests de résilience en cours (voir section Tests) ; mesures de performance pas commencées |
+| 10 | Validation et soutenance | 🟨 Tests de résilience et mesures de performance en cours (voir sections dédiées) |
 
 ## Architecture réellement construite
 
@@ -196,6 +196,66 @@ pipeline a continué normalement.
 | Arrêt propre du producteur, reprise contrôlée | `order_simulator.py` : handler SIGINT/SIGTERM, flush Kafka avant sortie, comptage des commandes générées affiché. Testé. |
 | Idempotence du stockage des agrégats | Contrainte `UNIQUE(category, window_start, window_end)` + `ON CONFLICT DO UPDATE` sur `sales_aggregates` ; `ON CONFLICT (order_id) DO UPDATE` sur `orders`. Démontré par la reprise à froid (mêmes totaux après recalcul complet) et par le test de doublon |
 
+## Mesures de performance (cahier des charges, section 14)
+
+Protocole : `order_simulator.py` lancé exactement 60 secondes (paramètre
+`PRODUCER_INTERVAL_*_SECONDS` variable entre les deux expériences), arrêt
+propre (SIGTERM), lecture du nombre de commandes générées dans les logs,
+`docker stats --no-stream` sur `kafka-demo`/`spark-streaming-demo`/`postgres-demo`
+pris ~5s avant l'arrêt, latence mesurée sur la dernière commande payée
+(différence entre son `event_timestamp` et l'instant où elle devient lisible
+dans la table `orders`).
+
+### Expérience A — débit par défaut (intervalle 0,5–2 s)
+
+| Indicateur | Valeur |
+|---|---|
+| Commandes générées | 51 en 60 s |
+| Débit | **0,85 commande/s** (~51/min) |
+| CPU Kafka | 4,45 % |
+| CPU Spark | 353 % (plusieurs cœurs utilisés par le micro-batching) |
+| CPU PostgreSQL | ~0 % |
+| RAM Spark | 1,93 GiB |
+| RAM Kafka | 953 MiB |
+| RAM PostgreSQL | 37,6 MiB |
+| Latence observée | < 17 s (commande émise à 12:55:57.83, déjà visible en base à 12:56:14.90) — cohérent avec le déclencheur Spark configuré à 10 s (`trigger(processingTime="10 seconds")`) |
+
+### Expérience B — débit élevé (intervalle 0,02–0,05 s)
+
+| Indicateur | Valeur |
+|---|---|
+| Commandes générées | 1698 en 60 s |
+| Débit | **28,3 commandes/s** (~1698/min) — **×33 par rapport à l'expérience A** |
+| CPU Kafka | 10,90 % |
+| CPU Spark | 35,44 % (instantané, voir note ci-dessous) |
+| CPU PostgreSQL | ~0 % |
+| RAM Spark | 1,99 GiB |
+| RAM Kafka | 955 MiB |
+| RAM PostgreSQL | 38,7 MiB |
+| Latence observée | < 16,2 s (commande émise à 12:57:32.96, déjà visible en base à 12:57:48.32) |
+
+### Interprétation
+
+- **Débit** : le pipeline absorbe un débit de production ×33 (0,85 → 28,3
+  commandes/s) sans erreur ni rejet, Kafka et PostgreSQL restant très peu
+  sollicités dans les deux cas (CPU Kafka 4,45 % → 10,9 %, PostgreSQL ~0 %
+  dans les deux cas). Le goulot d'étranglement se situe côté traitement Spark
+  (jointure stream-stream + double upsert PostgreSQL par micro-batch), pas
+  côté transport ou stockage.
+- **CPU Spark, note de méthode** : `docker stats` est un instantané, pas une
+  moyenne sur 60 s — le relevé de l'expérience A (353 %) a été pris alors que
+  Spark terminait de rattraper le retard initial après un redémarrage à
+  froid, pendant que celui de l'expérience B (35 %) a capté un intervalle
+  plus calme entre deux déclenchements. Une mesure plus rigoureuse
+  utiliserait `docker stats` en continu (streaming, pas `--no-stream`) sur
+  toute la fenêtre et calculerait une moyenne — limite assumée de ce protocole.
+- **Latence** : stable en ordre de grandeur entre les deux expériences
+  (~16-17 s), dominée par l'intervalle de déclenchement Spark configuré à
+  10 s (`trigger(processingTime="10 seconds")`) plutôt que par le débit de
+  production lui-même à ces niveaux de charge — réduire ce trigger
+  rapprocherait la latence du temps réel au prix d'une charge CPU plus
+  constante sur Spark.
+
 ## Limites connues (à exposer en soutenance)
 
 - **Reprise à chaud de Spark lente/bloquante.** Redémarrer le job avec un
@@ -222,12 +282,21 @@ pipeline a continué normalement.
 
 ## Prochaines étapes
 
-1. Déployer sur Kubernetes dès le cluster disponible (`k8s/README.md`).
+1. **Déployer sur Kubernetes dès le cluster disponible** (`k8s/README.md`) —
+   seul point bloquant restant, en attente de l'activation de Kubernetes
+   dans Docker Desktop (Settings → Kubernetes → Enable Kubernetes).
 2. Test « pod indisponible » (`kubectl delete pod`) une fois le cluster en place.
-3. Test « événement tardif » (publier un événement avec un `event_time` ancien,
-   observer le comportement vis-à-vis du watermark).
-4. Mesures de performance (débit, latence, ressources CPU/RAM), au moins
-   2 expériences en faisant varier le débit du producteur et/ou les partitions.
-5. Dépôt Git (rien n'est encore versionné).
-6. Éventuellement : repartir sur la reprise à chaud de Spark si le temps le
-   permet.
+3. Éventuellement : repartir sur la reprise à chaud de Spark si le temps le
+   permet (cause non confirmée avec certitude — voir Limites connues).
+4. Support de soutenance (slides/démo live).
+
+### Fait depuis la dernière mise à jour
+
+- Dépôt Git initialisé (commit initial propre, `.env` exclu).
+- Test « doublon d'event_id » : confirmé (`order_count=1`).
+- Bug trouvé et corrigé : ligne malformée crashait tout le job Spark →
+  isolation ligne par ligne.
+- Test « PostgreSQL indisponible » : confirmé (reconnexion auto, 0 perte).
+- Test « événement tardif » : confirmé (rejet silencieux par le watermark).
+- Mesures de performance : 2 expériences réalisées (débit ×33, 0,85 → 28,3
+  commandes/s), goulot d'étranglement identifié côté traitement Spark.
