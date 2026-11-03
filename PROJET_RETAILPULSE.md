@@ -127,7 +127,7 @@ type `kind`). Voir [`k8s/README.md`](k8s/README.md) pour l'ordre d'application.
 | Job `collector` | ✅ Complete — 194 produits + 208 clients publiés dans Kafka |
 | Job `reference-loader` | ✅ Complete après 1 retry (premier essai en échec transitoire : coordinateur Kafka pas encore élu juste après le démarrage du broker — comportement normal, le `backoffLimit` du Job a géré la reprise automatiquement) |
 | `order-simulator` (Deployment) | ✅ Running, génère des commandes |
-| `spark` (Deployment) | ✅ Running (après un pull d'image volumineux — `quay.io/jupyter/pyspark-notebook` doit être importé dans le containerd interne du nœud `kind`, plusieurs minutes) |
+| `spark` (Deployment) | ✅ Running, **pipeline complet vérifié en base** : `[orders batch 0] 282 ligne(s)`, `[aggregates batch 0] 55 ligne(s)` → confirmé via `psql` dans le cluster (`orders` : 282 lignes, `sales_aggregates` : 55 lignes, 1 626 527,97 € de CA). Démarrage lent (~5 min) : `quay.io/jupyter/pyspark-notebook` doit être importé dans le containerd interne du nœud `kind`, séparé du cache Docker habituel |
 | `dashboard` (Deployment + Service NodePort) | ✅ Running, healthcheck HTTP OK |
 
 ### Accès au dashboard — limite réseau NodePort découverte
