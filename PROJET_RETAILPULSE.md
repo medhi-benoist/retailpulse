@@ -114,9 +114,19 @@ largement surdimensionné pour ce volume pédagogique).
 
 ## Kubernetes (`k8s/`)
 
-**Déployé et vérifié** sur le Kubernetes intégré à Docker Desktop (cluster
-`docker-desktop`, nœud `desktop-control-plane` — implémentation interne de
-type `kind`). Voir [`k8s/README.md`](k8s/README.md) pour l'ordre d'application.
+**Déployé et vérifié sur deux clusters distincts**, pour la portabilité :
+Kubernetes intégré à Docker Desktop (cluster `docker-desktop`, nœud
+`desktop-control-plane` — implémentation interne de type `kind`) **et**
+minikube (pilote Docker, cluster `minikube`). Mêmes manifestes, même ordre
+d'application sur les deux. Voir [`k8s/README.md`](k8s/README.md) et
+[`RAPPORT.md`](RAPPORT.md#8-déploiement-kubernetes) (section 8, captures
+d'écran des deux clusters).
+
+Installation minikube : `winget install -e --id Kubernetes.minikube`, puis
+`minikube start --driver=docker`. Les images locales doivent être chargées
+explicitement (`minikube image load <image>`), minikube ayant son propre
+magasin d'images séparé du démon Docker de l'hôte — contrairement au
+Kubernetes de Docker Desktop qui partage directement le même magasin.
 
 ### État du déploiement
 

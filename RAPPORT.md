@@ -77,6 +77,11 @@ Chaque flèche correspond à un transport Kafka ou une écriture PostgreSQL ;
 aucun composant n'appelle directement un autre composant applicatif, ce qui
 permet à chacun d'évoluer, de tomber ou d'être redémarré indépendamment.
 
+**Tableau de bord**, alimenté par les données réelles du pipeline (thème
+sombre, palette validée pour l'accessibilité) :
+
+![Tableau de bord RetailPulse](docs/screenshots/01_dashboard.png)
+
 ### 2.2 Architecture Kubernetes
 
 ```
@@ -295,30 +300,91 @@ rigoureuse utiliserait un relevé continu moyenné sur toute la fenêtre.
 
 ## 8. Déploiement Kubernetes
 
-Déployé sur le Kubernetes intégré à Docker Desktop. Toutes les ressources
-sont `Running`/`Complete` et le pipeline a été vérifié de bout en bout
-**directement en base** : `[orders batch 0] 282 ligne(s)`,
-`[aggregates batch 0] 55 ligne(s)`, confirmés via `psql` dans le cluster
-(`sales_aggregates` : 55 lignes, 1 626 527,97 € de CA calculé).
+Le pipeline a été déployé et vérifié **sur deux clusters Kubernetes
+distincts**, pour démontrer la portabilité des manifestes (`k8s/`) et ne pas
+dépendre d'une seule implémentation locale :
 
-**Constat d'infrastructure documenté** : le nœud du cluster s'appelle
-`desktop-control-plane`, signature typique d'une implémentation `kind`
-(Kubernetes-in-Docker) pour le Kubernetes intégré de Docker Desktop. Le
-Service `dashboard` (type `NodePort`, port 30851, conforme à la demande du
-cahier des charges) fonctionne correctement **à l'intérieur** du cluster
-(vérifié par un appel HTTP depuis un autre pod → `200`), mais **le NodePort
-n'est pas routé automatiquement vers `localhost` depuis Windows** sur ce type
-de cluster. Contournement utilisé et documenté : `kubectl port-forward
-svc/dashboard 8502:8501`. Sur un cluster multi-nœuds réel (cloud ou
-on-premise), le NodePort fonctionnerait nativement sans ce contournement —
-c'est une particularité de cet environnement de développement local, pas une
-erreur du manifeste.
+1. **Kubernetes intégré à Docker Desktop** (cluster `docker-desktop`).
+2. **minikube** (pilote Docker), cluster totalement indépendant.
 
-Le Job `reference-loader` a échoué une première fois lors du tout premier
-déploiement (`NOT_COORDINATOR`, coordinateur Kafka pas encore élu juste après
-le démarrage du broker) ; le `backoffLimit` du Job a déclenché une reprise
-automatique qui a réussi — comportement correct, démontrant la robustesse du
-mécanisme de retry Kubernetes sans intervention manuelle.
+Les mêmes manifestes (`kubectl apply -f k8s/...`) ont été appliqués tels
+quels sur les deux clusters, dans le même ordre documenté
+(`k8s/README.md`), avec un seul ajustement opérationnel : les images locales
+(`retailpulse-app`, `retailpulse-dashboard`, `apache/kafka`,
+`postgres`, `quay.io/jupyter/pyspark-notebook`) ont dû être chargées
+explicitement dans minikube via `minikube image load`, chaque pilote ayant
+son propre magasin d'images séparé du démon Docker de l'hôte.
+
+### 8.1 État des deux clusters
+
+**Docker Desktop** — toutes les ressources `Running`/`Complete` :
+
+![Pods Kubernetes — Docker Desktop](docs/screenshots/02_k8s_docker_desktop.png)
+
+**minikube** — même résultat, déployé indépendamment :
+
+![Pods Kubernetes — minikube](docs/screenshots/03_k8s_minikube.png)
+
+### 8.2 Pipeline vérifié de bout en bout sur les deux clusters
+
+Traitement Spark continu (ici sur minikube, plusieurs micro-batchs
+consécutifs) :
+
+![Traitement Spark Structured Streaming](docs/screenshots/07_spark_streaming.png)
+
+Données confirmées directement en base PostgreSQL, dans chaque cluster :
+
+| | minikube | Docker Desktop |
+|---|---|---|
+| `orders` | 505 lignes | 3303 lignes |
+| `sales_aggregates` | 71 lignes | 434 lignes |
+| CA total | 2 564 630,70 € | 16 172 264,95 € |
+
+![PostgreSQL — minikube](docs/screenshots/04_postgres_minikube.png)
+![PostgreSQL — Docker Desktop](docs/screenshots/05_postgres_dockerdesktop.png)
+
+### 8.3 Test de résilience « pod indisponible » (refait sur minikube)
+
+![Test pod indisponible](docs/screenshots/06_resilience_pod_test.png)
+
+Nouvelle confirmation, sur un second cluster indépendant : pod supprimé →
+nouveau pod `Running` en **8 secondes**, sans intervention manuelle.
+
+### 8.4 Constats d'infrastructure documentés
+
+- **NodePort non routé vers l'hôte sur Docker Desktop.** Le nœud du cluster
+  Docker Desktop s'appelle `desktop-control-plane`, signature typique d'une
+  implémentation `kind` (Kubernetes-in-Docker). Le Service `dashboard`
+  (type `NodePort`, port 30851, conforme à la demande du cahier des charges)
+  fonctionne correctement **à l'intérieur** du cluster (vérifié par un appel
+  HTTP depuis un autre pod → `200`), mais le NodePort n'est pas routé
+  automatiquement vers `localhost` depuis Windows sur ce cluster.
+  Contournement documenté : `kubectl port-forward svc/dashboard
+  8502:8501`. **Sur minikube, ce problème ne se reproduit pas** —
+  `minikube service dashboard -n retailpulse` (ou le NodePort via l'IP du
+  nœud minikube) expose correctement le service, confirmant qu'il s'agit
+  d'une particularité de l'intégration Docker Desktop et non du manifeste
+  Kubernetes lui-même.
+- **Reprise automatique du Job `reference-loader`.** Sur les deux clusters,
+  le premier essai du Job a échoué (`NOT_COORDINATOR`, coordinateur Kafka
+  pas encore élu juste après le démarrage du broker) ; le `backoffLimit` du
+  Job a déclenché une reprise automatique qui a réussi à chaque fois —
+  comportement reproductible, démontrant la robustesse du mécanisme de
+  retry Kubernetes sans intervention manuelle.
+- **Perte de topics Kafka après arrêt brutal du démon Docker (Docker
+  Desktop).** Après une fermeture non contrôlée de Docker Desktop (le
+  processus a été tué plutôt qu'arrêté proprement), les topics
+  `retail-products`/`retail-customers` ont disparu du broker Kafka à son
+  redémarrage (`retail-orders`/`retail-order-events` ont survécu), rendant
+  `order-simulator` et `spark` incapables de démarrer
+  (`CrashLoopBackOff`). Diagnostic confirmé par `kafka-topics.sh --list`.
+  Corrigé en relançant simplement les Jobs `collector`/`reference-loader`
+  (idempotents) puis en redémarrant les pods en échec — aucune perte de
+  données PostgreSQL déjà persistées. Limite assumée d'un broker Kafka à
+  **un seul nœud** (RF=1, documenté section 3.1) : sans réplication, un
+  arrêt non propre du seul broker peut corrompre l'état le plus récent de
+  certains topics. Non reproduite sur minikube dans cette session (cluster
+  resté stable pendant toute la durée des tests).
 
 ## 9. Limites connues
 
@@ -373,5 +439,7 @@ tp-kafka-python-json/
 ├── streaming/streaming_job.py
 ├── dashboard/                 Tableau de bord Streamlit
 ├── k8s/                       Manifestes Kubernetes + README.md dédié
-└── docs/tp-kafka-base.md      TP Kafka initial (point de départ)
+└── docs/
+    ├── tp-kafka-base.md       TP Kafka initial (point de départ)
+    └── screenshots/           Captures d'écran (dashboard, kubectl, tests)
 ```
